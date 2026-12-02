@@ -37,7 +37,11 @@ import type { ConduitConfig } from '../config/types.js';
 export interface ChainSet {
   /** The run's id. Identical to `chains.root` — not a coincidence to code around. */
   runId: string;
-  /** The workflow id the run is of. */
+  /**
+   * The workflow the run is of, as the authority holds it: its entity ID, a
+   * UUID — not the workflow file's `id`. It is checked to be a string and
+   * compared with nothing.
+   */
   workflowId: string;
   /** The execution handle the caller supplied, echoed back. */
   executionId?: string;
@@ -68,8 +72,10 @@ function isChainSet(body: unknown): body is ChainSet {
 /**
  * Asks the authority for this run's chain identities.
  *
- * @param workflowId - The workflow id the run is of — the one identifier a
- *   tool legitimately holds, because a human put that workflow in place.
+ * @param workflowKey - The workflow the run is of, named by its group and its
+ *   id, written `group/id` — the one name a tool legitimately holds, because a
+ *   human put that workflow file in place and both are in it. The authority
+ *   holds a workflow as unique by the pair, so an id alone answers 404.
  * @param conduit - Connection details; `undefined`/no URL → `null` (offline).
  * @param opts - `tool` is the asking identity and is REQUIRED by the daemon;
  *   `execution` is this producer's own handle for this execution.
@@ -78,14 +84,15 @@ function isChainSet(body: unknown): body is ChainSet {
  *   unusable body, or dies mid-redelivery.
  */
 export async function acquireChains(
-  workflowId: string,
+  workflowKey: string,
   conduit: ConduitConfig | undefined,
   opts: { tool: string; execution?: string },
 ): Promise<ChainSet | null> {
   const logger = getLogger();
   if (!conduit?.url) return null;
 
-  const query = new URLSearchParams({ workflow: workflowId, tool: opts.tool });
+  // `URLSearchParams` percent-encodes the key's `/`, so it travels as `%2F`.
+  const query = new URLSearchParams({ workflow: workflowKey, tool: opts.tool });
   if (opts.execution) query.set('execution', opts.execution);
   const url = `${conduit.url}/api/v1/chains?${query.toString()}`;
 
@@ -101,25 +108,25 @@ export async function acquireChains(
       if (attempt === 1) {
         // No daemon answered — offline fallback is legitimate.
         logger.warn(
-          { err: (err as Error).message, workflowId, tool: opts.tool },
+          { err: (err as Error).message, workflowKey, tool: opts.tool },
           'no Conduit daemon answered the chain handshake; offline fallback permitted',
         );
         return null;
       }
       throw new ConduitAnsweredError(
-        `Conduit stopped answering during handshake redelivery for '${workflowId}' ` +
+        `Conduit stopped answering during handshake redelivery for '${workflowKey}' ` +
           `(attempt ${attempt}/${MAX_ATTEMPTS}): ${(err as Error).message}`,
       );
     }
 
     if (response.status === 503) {
       if (attempt < MAX_ATTEMPTS) {
-        logger.warn({ workflowId, attempt }, 'handshake got 503; redelivering');
+        logger.warn({ workflowKey, attempt }, 'handshake got 503; redelivering');
         await new Promise((r) => setTimeout(r, RETRY_DELAY_MS * attempt));
         continue;
       }
       throw new ConduitAnsweredError(
-        `Conduit answered 503 for the chain handshake of '${workflowId}' ${MAX_ATTEMPTS} times`,
+        `Conduit answered 503 for the chain handshake of '${workflowKey}' ${MAX_ATTEMPTS} times`,
         503,
       );
     }
@@ -142,7 +149,7 @@ export async function acquireChains(
       const conflict =
         response.status === 409 && isChainSet(body) ? ` (existing runId ${body.runId})` : '';
       throw new ConduitAnsweredError(
-        `Conduit refused the chain handshake for '${workflowId}' as ` +
+        `Conduit refused the chain handshake for '${workflowKey}' as ` +
           `tool '${opts.tool}': HTTP ${response.status} ${detail}${conflict}`,
         response.status,
       );
@@ -150,7 +157,7 @@ export async function acquireChains(
 
     if (!isChainSet(body)) {
       throw new ConduitAnsweredError(
-        `Conduit answered the chain handshake for '${workflowId}' with an unusable body: ` +
+        `Conduit answered the chain handshake for '${workflowKey}' with an unusable body: ` +
           text.slice(0, 200),
         response.status,
       );
@@ -158,7 +165,7 @@ export async function acquireChains(
 
     logger.info(
       {
-        workflowId,
+        workflowKey,
         tool: opts.tool,
         execution: opts.execution,
         runId: body.runId,

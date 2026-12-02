@@ -105,8 +105,10 @@ interface BuildContext {
    */
   chainIdSource: 'conduit' | 'bus' | 'fallback';
   /**
-   * The workflow id of the run — the value handed to the chain handshake,
-   * stamped on every event so an arrival identifies its workflow by itself.
+   * The workflow id of the run, stamped on every event so an arrival
+   * identifies its workflow by itself. It is the id alone: the chain handshake
+   * names the workflow as `group/id` (see {@link conduitWorkflowKey}), and an
+   * event on a chain Conduit minted may still carry the id by itself.
    */
   workflowId: string;
   synth: boolean;
@@ -371,6 +373,29 @@ function buildSpawns(
 }
 
 /**
+ * The name Conduit knows a workflow by: its group and its id, written
+ * `group/id`, both trimmed. Conduit holds a workflow as unique by that pair —
+ * two groups may each hold a workflow with the same id — so the id alone names
+ * nothing there (it answers 404), and a workflow file that names no group
+ * cannot be asked for at all.
+ *
+ * @param workflowMeta - The workflow file's own `id` and `group`.
+ * @returns The key the chain handshake sends as `workflow`.
+ * @throws {Error} When the group is missing, or blank once trimmed.
+ */
+function conduitWorkflowKey(workflowMeta: { id: string; group?: string }): string {
+  const id = workflowMeta.id.trim();
+  const group = workflowMeta.group?.trim();
+  if (!group) {
+    throw new Error(
+      `workflow '${id}' names no group: Conduit names a workflow by its group and its id, ` +
+        `as group/id. Add a group to the workflow file, or run with --no-conduit.`,
+    );
+  }
+  return `${group}/${id}`;
+}
+
+/**
  * Builds a fully pre-allocated event manifest for the given workflow run.
  *
  * Accepts either the resolved main {@link ResolvedChain} (from
@@ -378,19 +403,23 @@ function buildSpawns(
  * sub-chains are modelled — or a flat {@link ResolvedEvent} list (legacy /
  * test callers), treated as a main chain with no sub-chains.
  *
- * @param workflowMeta - The workflow `id` and `name` used for chain ID
- *   acquisition and manifest metadata.
+ * @param workflowMeta - The workflow file's `id`, `name` and `group`. The id
+ *   and name go into the manifest and the fallback chain IDs. The group is
+ *   read only when Conduit is configured and `opts.noConduit` is false: the
+ *   chain handshake names the workflow as `group/id`, so such a run needs one,
+ *   and a run without Conduit does not.
  * @param input - The resolved main chain, or a flat list of resolved events.
  * @param config - Merged Iron Monkey configuration supplying bus, tool, and
  *   schema-path settings.
  * @param opts - Build-time options controlling conduit bypass, seeding, and
  *   bus targeting.
  * @returns A fully populated {@link Manifest} ready for injection and emission.
- * @throws {Error} If no CDEvent schema is found for an event type or if a
- *   generated payload fails schema validation.
+ * @throws {Error} If Conduit is configured and the workflow names no group, if
+ *   no CDEvent schema is found for an event type, or if a generated payload
+ *   fails schema validation.
  */
 export async function buildManifest(
-  workflowMeta: { id: string; name: string },
+  workflowMeta: { id: string; name: string; group?: string },
   input: ResolvedChain | ResolvedEvent[],
   config: IronMonkeyConfig,
   opts: BuildManifestOptions,
@@ -469,10 +498,16 @@ export async function buildManifest(
       );
     }
     const tool = config.conduit?.tool ?? DEFAULT_CONDUIT_TOOL;
-    const chainSet = await acquireChains(workflowMeta.id, config.conduit, {
-      tool,
-      execution: runId,
-    });
+    // The workflow is named as `group/id`, so a workflow that names no group
+    // is refused here — before the request, and so before any event exists,
+    // as the handshake's own refusals are. With no Conduit URL there is nobody
+    // to name it to: no key is made, and the run goes offline as it always has.
+    const chainSet = conduitConfigured
+      ? await acquireChains(conduitWorkflowKey(workflowMeta), config.conduit, {
+          tool,
+          execution: runId,
+        })
+      : null;
     if (!chainSet) {
       warnFallback('no Conduit daemon answered the chain handshake');
       chainId = generateFallbackChainId(workflowMeta.name);

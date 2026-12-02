@@ -53,7 +53,7 @@ export function validateCommand(): Command {
     const busName = resolveBusName(config, options.bus as string | undefined);
 
     const manifest = await buildManifest(
-      { id: workflow.workflow.id, name: workflow.workflow.name },
+      { id: workflow.workflow.id, name: workflow.workflow.name, group: workflow.workflow.group },
       mainChain,
       config,
       { noConduit: true, seed: options.seed as number | undefined, busName },

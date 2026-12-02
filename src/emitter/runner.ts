@@ -202,7 +202,7 @@ export async function runWorkflow(
   }
 
   const manifest = await buildManifest(
-    { id: workflow.workflow.id, name: workflow.workflow.name },
+    { id: workflow.workflow.id, name: workflow.workflow.name, group: workflow.workflow.group },
     mainChain,
     config,
     {

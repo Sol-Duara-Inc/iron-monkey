@@ -38,7 +38,7 @@ export function dryRunCommand(): Command {
     // interval reaches the planner as exact-interval mode, spawned chains
     // included (the old approach mutated main-chain timing fields only).
     const manifest = await buildManifest(
-      { id: workflow.workflow.id, name: workflow.workflow.name },
+      { id: workflow.workflow.id, name: workflow.workflow.name, group: workflow.workflow.group },
       mainChain,
       config,
       {

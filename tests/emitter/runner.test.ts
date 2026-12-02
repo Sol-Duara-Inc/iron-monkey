@@ -242,6 +242,23 @@ describe('runWorkflow', () => {
     expect(mockBus.connect).toHaveBeenCalled();
   });
 
+  it("hands the workflow file's group to the manifest builder", async () => {
+    // Conduit names a workflow by its group and its id, and the builder only
+    // knows the group if the runner passes it on. Without it every run against
+    // a configured Conduit is refused as naming no group.
+    (validateWorkflow as ReturnType<typeof vi.fn>).mockResolvedValue({
+      workflow: { id: 'deploy', group: 'ops', name: 'test', version: 1, produces: [] },
+    });
+    const manifest = makeManifest([makeEvent()]);
+    (buildManifest as ReturnType<typeof vi.fn>).mockResolvedValue(manifest);
+    (applyInjections as ReturnType<typeof vi.fn>).mockReturnValue(manifest);
+
+    await runWorkflow(new FileWorkflowSource('workflow.yaml'), {});
+
+    const [workflowMeta] = (buildManifest as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(workflowMeta).toEqual({ id: 'deploy', name: 'test', group: 'ops' });
+  });
+
   it('skips events whose emitStatus is "skipped" and does not call bus.emit for them', async () => {
     const skipped = makeEvent({ eventId: 'evt-1', emitStatus: 'skipped' });
     const normal = makeEvent({
