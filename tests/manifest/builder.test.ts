@@ -263,6 +263,19 @@ describe('buildManifest — the chain handshake', () => {
     conduit: { url: 'http://conduit.example:8080' },
   };
 
+  /**
+   * Conduit names a workflow by its group and its id, so a build that reaches
+   * the handshake names a group. The file-wide `meta` names none: it is what a
+   * run without Conduit builds with.
+   */
+  const opsMeta = { id: 'test-wf', name: 'test-workflow', group: 'ops' };
+
+  /**
+   * What the answer calls the workflow: its entity ID, a UUID — not the
+   * workflow file's id. Nothing is compared with it.
+   */
+  const WORKFLOW_ENTITY_ID = '0b6c1f1e-5d3a-4c2e-9a1f-1a2b3c4d5e01';
+
   /** The answered chain set, in the shape the line actually returns. */
   const chainsResponse = (chains: Record<string, string>, status = 200) => ({
     ok: status < 400,
@@ -270,7 +283,7 @@ describe('buildManifest — the chain handshake', () => {
     text: async () =>
       JSON.stringify({
         runId: chains.root,
-        workflowId: meta.id,
+        workflowId: WORKFLOW_ENTITY_ID,
         executionId: 'whatever-the-caller-sent',
         chains,
       }),
@@ -278,10 +291,17 @@ describe('buildManifest — the chain handshake', () => {
 
   const ROOT = '99999999-aaaa-4bbb-8ccc-dddddddddddd';
 
+  /** The refusal, word for word: an operator reads it, and it names both ways out. */
+  const NO_GROUP =
+    "workflow 'test-wf' names no group: Conduit names a workflow by its group and its id, " +
+    'as group/id. Add a group to the workflow file, or run with --no-conduit.';
+
   it('acquires every chain in ONE GET and runs on the id the authority minted', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(chainsResponse({ root: ROOT })));
     try {
-      const manifest = await buildManifest(meta, [singleEvent], CONDUIT_CFG, { noConduit: false });
+      const manifest = await buildManifest(opsMeta, [singleEvent], CONDUIT_CFG, {
+        noConduit: false,
+      });
       expect(manifest.chainId).toBe(ROOT);
       expect(manifest.chainIdSource).toBe('conduit');
       expect(fetch).toHaveBeenCalledTimes(1);
@@ -292,11 +312,90 @@ describe('buildManifest — the chain handshake', () => {
       expect(init.method).toBe('GET');
       const parsed = new URL(url);
       expect(parsed.origin + parsed.pathname).toBe('http://conduit.example:8080/api/v1/chains');
-      expect(parsed.searchParams.get('workflow')).toBe(meta.id);
+      // The workflow is named by its group and its id; the id alone answers 404.
+      expect(parsed.searchParams.get('workflow')).toBe('ops/test-wf');
       // The handshake is REFUSED without a tool, and the run is keyed
       // `tool + ":" + execution` — so both must actually be on the wire.
       expect(parsed.searchParams.get('tool')).toBe('iron-monkey');
       expect(parsed.searchParams.get('execution')).toBe(manifest.runId);
+      // The answer's `workflowId` is a UUID, and the build above succeeded on
+      // it. The events still carry the workflow file's id, by itself.
+      expect(manifest.workflowId).toBe('test-wf');
+      expect(manifest.events[0].payload.context.workflowId).toBe('test-wf');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('refuses a workflow that names no group before asking Conduit', async () => {
+    vi.stubGlobal('fetch', vi.fn());
+    try {
+      await expect(
+        buildManifest({ id: 'test-wf', name: 'test-workflow' }, [singleEvent], CONDUIT_CFG, {
+          noConduit: false,
+        }),
+      ).rejects.toThrow(new Error(NO_GROUP));
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('refuses a group that is only spaces', async () => {
+    vi.stubGlobal('fetch', vi.fn());
+    try {
+      await expect(
+        buildManifest(
+          { id: 'test-wf', name: 'test-workflow', group: '   ' },
+          [singleEvent],
+          CONDUIT_CFG,
+          { noConduit: false },
+        ),
+      ).rejects.toThrow(new Error(NO_GROUP));
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('trims the group and the id', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(chainsResponse({ root: ROOT })));
+    try {
+      await buildManifest(
+        { id: ' test-wf ', name: 'n', group: ' ops ' },
+        [singleEvent],
+        CONDUIT_CFG,
+        { noConduit: false },
+      );
+      const [url] = (fetch as ReturnType<typeof vi.fn>).mock.calls[0] as [string];
+      expect(new URL(url).searchParams.get('workflow')).toBe('ops/test-wf');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('a run without Conduit needs no group', async () => {
+    const manifest = await buildManifest(
+      { id: 'test-wf', name: 'test-workflow' },
+      [singleEvent],
+      config,
+      { noConduit: true },
+    );
+    expect(manifest.chainIdSource).toBe('fallback');
+  });
+
+  it('--no-conduit needs no group, even past a configured Conduit', async () => {
+    // The refusal names --no-conduit as a way out, so it has to be one.
+    vi.stubGlobal('fetch', vi.fn());
+    try {
+      const manifest = await buildManifest(
+        { id: 'test-wf', name: 'test-workflow' },
+        [singleEvent],
+        CONDUIT_CFG,
+        { noConduit: true },
+      );
+      expect(manifest.chainIdSource).toBe('fallback');
+      expect(fetch).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllGlobals();
     }
@@ -306,7 +405,7 @@ describe('buildManifest — the chain handshake', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(chainsResponse({ root: ROOT })));
     try {
       await buildManifest(
-        meta,
+        opsMeta,
         [singleEvent],
         { ...CONDUIT_CFG, conduit: { url: 'http://conduit.example:8080', tool: 'jenkins-prod' } },
         { noConduit: false },
@@ -328,7 +427,7 @@ describe('buildManifest — the chain handshake', () => {
     );
     try {
       await expect(
-        buildManifest(meta, [singleEvent], CONDUIT_CFG, { noConduit: false }),
+        buildManifest(opsMeta, [singleEvent], CONDUIT_CFG, { noConduit: false }),
       ).rejects.toThrow(/handshake mismatch — two documents under one workflow id/);
     } finally {
       vi.unstubAllGlobals();
@@ -341,7 +440,7 @@ describe('buildManifest — the chain handshake', () => {
       vi.fn().mockResolvedValueOnce(chainsResponse({ root: ROOT, 'p6.s0': 'other-id' })),
     );
     try {
-      await buildManifest(meta, [singleEvent], CONDUIT_CFG, { noConduit: false });
+      await buildManifest(opsMeta, [singleEvent], CONDUIT_CFG, { noConduit: false });
       expect.unreachable('should have thrown');
     } catch (err) {
       expect((err as Error).message).toContain('producer derived: root');
@@ -358,7 +457,7 @@ describe('buildManifest — the chain handshake', () => {
     );
     try {
       await expect(
-        buildManifest(meta, [singleEvent], CONDUIT_CFG, { noConduit: false }),
+        buildManifest(opsMeta, [singleEvent], CONDUIT_CFG, { noConduit: false }),
       ).rejects.toThrow(/unusable body/);
     } finally {
       vi.unstubAllGlobals();
@@ -378,7 +477,7 @@ describe('buildManifest — the chain handshake', () => {
     );
     try {
       await expect(
-        buildManifest(meta, [singleEvent], CONDUIT_CFG, { noConduit: false }),
+        buildManifest(opsMeta, [singleEvent], CONDUIT_CFG, { noConduit: false }),
       ).rejects.toThrow(/HTTP 400/);
     } finally {
       vi.unstubAllGlobals();
@@ -391,7 +490,7 @@ describe('buildManifest — the chain handshake', () => {
     // handshake is never made and every event is refused.
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(chainsResponse({ root: ROOT })));
     try {
-      const manifest = await buildManifest(meta, [singleEvent], CONDUIT_CFG, {
+      const manifest = await buildManifest(opsMeta, [singleEvent], CONDUIT_CFG, {
         noConduit: false,
         chainId: 'bus-minted-id',
         chainIdSource: 'bus',
@@ -417,7 +516,9 @@ describe('buildManifest — the chain handshake', () => {
   it('falls back offline when no daemon answers the handshake', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new Error('ECONNREFUSED')));
     try {
-      const manifest = await buildManifest(meta, [singleEvent], CONDUIT_CFG, { noConduit: false });
+      const manifest = await buildManifest(opsMeta, [singleEvent], CONDUIT_CFG, {
+        noConduit: false,
+      });
       expect(manifest.chainIdSource).toBe('fallback');
       expect(manifest.chainId).toMatch(/^urn:sol-duara:fallback:/);
     } finally {

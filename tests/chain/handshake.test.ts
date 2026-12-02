@@ -33,16 +33,22 @@ const OK = { runId: 'run-1', workflowId: 'wf', executionId: 'exec-1', chains: CH
 describe('acquireChains — what goes on the wire', () => {
   it('is a GET, and carries workflow, tool and execution', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(answer(OK)));
-    const set = await acquireChains('wf', CONDUIT, { tool: 'iron-monkey', execution: 'exec-1' });
+    // The workflow is named by its group and its id, written `group/id`.
+    const set = await acquireChains('ops/deploy', CONDUIT, {
+      tool: 'iron-monkey',
+      execution: 'exec-1',
+    });
     expect(set?.chains).toEqual(CHAINS);
     const [url, init] = (fetch as ReturnType<typeof vi.fn>).mock.calls[0] as [
       string,
       { method: string },
     ];
     expect(init.method).toBe('GET');
+    // The slash travels percent-encoded, and reads back as it was written.
+    expect(url).toContain('workflow=ops%2Fdeploy');
     const q = new URL(url).searchParams;
     expect([q.get('workflow'), q.get('tool'), q.get('execution')]).toEqual([
-      'wf',
+      'ops/deploy',
       'iron-monkey',
       'exec-1',
     ]);
