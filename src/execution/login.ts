@@ -8,6 +8,7 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { IncomingHttpHeaders } from 'node:http';
+import type { TLSSocket } from 'node:tls';
 
 /** How the tool takes its credential. */
 export type TokenScheme = 'bearer' | 'basic' | `header:${string}`;
@@ -39,15 +40,43 @@ export interface LoginVerdict {
   reason?: string;
 }
 
-/** One entry of the login record. */
-export interface LoginRecordEntry extends LoginVerdict {
+/**
+ * One login a request presented: its form, and who presented it. The identity
+ * is never a secret: a user name, a certificate's `CN`, or a fingerprint.
+ */
+export interface PresentedLogin {
+  presented: string;
+  /** Present only when the login has one. */
+  identity?: string;
+}
+
+/** One entry of the login record, written once its answer is sent. */
+export interface LoginRecordEntry {
   /** When the request arrived, ISO-8601. */
   at: string;
   method: string;
   route: string;
+  presented: string;
+  identity?: string;
+  /** `told` when a told answer was used; else as the login judged it. */
+  outcome: 'accepted' | 'refused' | 'told';
+  /** On a refusal only. */
+  reason?: string;
+  /** The HTTP status sent. */
+  status: number;
 }
 
-const HEADER_NAME = /^[A-Za-z0-9-]+$/;
+/** A header name: letters, digits and hyphens. */
+export const HEADER_NAME = /^[A-Za-z0-9-]+$/;
+
+/**
+ * Names a secret without keeping it: `sha256:` and the first 16 lower-case
+ * hex digits of the SHA-256 of its UTF-8 bytes. A test that knows the
+ * placeholder it sent can compute the same name; nobody can go back from it.
+ */
+export function fingerprint(material: string): string {
+  return `sha256:${createHash('sha256').update(material, 'utf8').digest('hex').slice(0, 16)}`;
+}
 
 /**
  * Reads a scheme as Conduit reads one, so a scheme copied from Conduit means
@@ -147,6 +176,64 @@ function presentedForm(headers: IncomingHttpHeaders, scheme: TokenScheme): strin
   const auth = authorization(headers);
   if (auth === undefined) return 'none';
   return NAMED_WORDS.has(auth.word) ? auth.word : 'authorization';
+}
+
+/** The user part of a Basic credential: the decoded text before the first `:`. */
+function basicUser(encoded: string | undefined): string | undefined {
+  if (encoded === undefined || encoded === '') return undefined;
+  const decoded = Buffer.from(encoded, 'base64').toString('utf-8');
+  const colon = decoded.indexOf(':');
+  return colon > 0 ? decoded.slice(0, colon) : undefined;
+}
+
+/** A presented login, with the identity left out when there is none. */
+function login(presented: string, identity: string | undefined): PresentedLogin {
+  return identity === undefined || identity === '' ? { presented } : { presented, identity };
+}
+
+/** The subject `CN` of the client's certificate, `null` when it presented none. */
+function clientCertificate(socket: TLSSocket | undefined): { cn?: string } | null {
+  if (socket === undefined) return null;
+  // An empty object, not null, is what Node answers when the client sent none.
+  const peer = socket.getPeerCertificate();
+  if (peer === null || typeof peer !== 'object' || Object.keys(peer).length === 0) return null;
+  const cn: unknown = peer.subject?.CN;
+  if (typeof cn === 'string') return { cn };
+  if (Array.isArray(cn) && typeof cn[0] === 'string') return { cn: cn[0] };
+  return {};
+}
+
+/**
+ * Reads the one login a request to the mocked tool presents, checking in this
+ * order: a named header, then `Authorization`, then a TLS client certificate,
+ * else `none`. Nothing is checked: not a token, not a certificate's chain.
+ *
+ * @param headers - The request's headers; Node lower-cases their names.
+ * @param named - The `header:<Name>` forms to look for, in order: the
+ *   scheme's first, then the ones answers name, in the order they were set.
+ *   The form is recorded with the name as it is written here.
+ * @param socket - The TLS socket, on the TLS port only.
+ */
+export function readLogin(
+  headers: IncomingHttpHeaders,
+  named: readonly string[],
+  socket?: TLSSocket,
+): PresentedLogin {
+  for (const form of named) {
+    const value = headers[form.slice('header:'.length).toLowerCase()];
+    if (typeof value === 'string' && value !== '') return login(form, fingerprint(value));
+  }
+  const auth = authorization(headers);
+  if (auth !== undefined) {
+    if (auth.word === 'bearer' || auth.word === 'token') {
+      return login(auth.word, auth.rest ? fingerprint(auth.rest) : undefined);
+    }
+    if (auth.word === 'basic') return login('basic', basicUser(auth.rest));
+    return login('authorization', fingerprint(headers.authorization as string));
+  }
+  const certificate = clientCertificate(socket);
+  if (certificate !== null) return login('client-cert', certificate.cn);
+  return { presented: 'none' };
 }
 
 /** The credential presented in the scheme's form, or `undefined` when none was. */

@@ -7,7 +7,14 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { serveCommand } from '../../src/cli/commands/serve.js';
 
-const KEYS = ['IRON_MONKEY_TOKEN', 'IRON_MONKEY_TOKEN_SCHEME', 'IRON_MONKEY_LOGIN'];
+const KEYS = [
+  'IRON_MONKEY_TOKEN',
+  'IRON_MONKEY_TOKEN_SCHEME',
+  'IRON_MONKEY_LOGIN',
+  'IRON_MONKEY_TLS_PORT',
+  'IRON_MONKEY_TLS_CERT',
+  'IRON_MONKEY_TLS_KEY',
+];
 const saved: Record<string, string | undefined> = {};
 let printed = '';
 
@@ -94,6 +101,33 @@ describe('serve: the login settings', () => {
   it('with no token set, the tool takes no credential', async () => {
     const [url, done] = await daemon([]);
     expect(await status(url)).toBe(200);
+    await done;
+  });
+});
+
+describe('serve: the TLS settings', () => {
+  it('22. refuses a TLS port without its files, or with a file it cannot read, before it listens', async () => {
+    const needs =
+      '--tls-port (IRON_MONKEY_TLS_PORT) needs --tls-cert and --tls-key (IRON_MONKEY_TLS_CERT, IRON_MONKEY_TLS_KEY)';
+    await expect(serve(['--tls-port', '0'])).rejects.toThrow(new Error(needs));
+    await expect(serve(['--tls-port', '0', '--tls-key', 'k.pem'])).rejects.toThrow(
+      new Error(needs),
+    );
+    process.env.IRON_MONKEY_TLS_PORT = '0';
+    await expect(serve(['--tls-cert', 'c.pem'])).rejects.toThrow(new Error(needs));
+
+    const missing = '/nonexistent/im-tls/server.pem';
+    const unreadable = serve(['--tls-port', '0', '--tls-cert', missing, '--tls-key', missing]);
+    await expect(unreadable).rejects.toThrow(/--tls-cert/);
+    await expect(unreadable).rejects.toThrow(missing);
+    expect(printed).not.toContain('iron-monkey daemon');
+  });
+
+  it('an empty TLS port is an unset one', async () => {
+    process.env.IRON_MONKEY_TLS_PORT = '';
+    const [url, done] = await daemon([]);
+    expect(await status(url)).toBe(200);
+    expect(printed).not.toContain('iron-monkey daemon (tls)');
     await done;
   });
 });

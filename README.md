@@ -195,6 +195,9 @@ iron-monkey version                   Print version and exit (also --version, -V
 --token <token>            Credential the tool's API requires (env IRON_MONKEY_TOKEN)
 --token-scheme <scheme>    bearer | basic | header:<Name> (env IRON_MONKEY_TOKEN_SCHEME)
 --login <login>            succeed | fail (env IRON_MONKEY_LOGIN)
+--tls-port <port>          Also serve over HTTPS on this port (env IRON_MONKEY_TLS_PORT)
+--tls-cert <file>          PEM server certificate and chain (env IRON_MONKEY_TLS_CERT)
+--tls-key <file>           PEM server private key (env IRON_MONKEY_TLS_KEY)
 --config <path>            Default Iron Monkey config for triggered runs
 --bus <name>               Default bus for triggered runs
 --workflow-root <dir>      Restrict triggered workflows to paths inside this dir
@@ -268,7 +271,11 @@ POST   /api/control/go-dark   stop answering: { "mode": "5xx"|"hang", "seconds":
 DELETE /api/control/go-dark   answer again
 GET    /api/control/login     the tool's login: { "login": "succeed"|"fail" }
 PUT    /api/control/login     set it, with the same body
-GET    /api/control/logins    the last 100 requests the login judged
+GET    /api/control/logins    the last 100 logins read: form, identity, outcome, status
+POST   /api/control/answers   tell how one login is answered (X-Iron-Monkey-* headers)
+GET    /api/control/answers   the told answers, in the order set
+DELETE /api/control/answers   forget them all
+POST   /oauth/token           the mocked token endpoint; answers only as told
 GET    /healthz               always answers, even while dark
 ```
 
@@ -289,7 +296,36 @@ credential. `--token`, `--token-scheme` (`bearer`, `basic`, `header:<Name>`)
 and `--login` (`succeed`, `fail`), or `IRON_MONKEY_TOKEN`,
 `IRON_MONKEY_TOKEN_SCHEME` and `IRON_MONKEY_LOGIN`, set it. A refusal is `401`
 with a `reason`; `/api/control/login` switches the login, and
-`/api/control/logins` shows the form each request presented, never its value.
+`/api/control/logins` shows each request's login, never its secret: `presented`
+(the form: `header:<Name>`, `bearer`, `basic`, `token`, `authorization`,
+`client-cert`, `refresh` or `none`), `identity` when it has one (the Basic
+user, the certificate's `CN`, or a fingerprint, `sha256:` and the first 16 hex
+digits of the SHA-256 of the material), `outcome` (`accepted`, `refused` or
+`told`), `reason` on a refusal, and the `status` sent.
+
+**Iron Monkey is a mock engine: you tell it how to answer a login.**
+`POST /api/control/answers` sets one told answer from its headers:
+`X-Iron-Monkey-Login: <form>[ <identity>]` (required), `X-Iron-Monkey-Status`
+(required, 200 to 599), `X-Iron-Monkey-Delay-Ms` (0 to 600000) and
+`X-Iron-Monkey-Location`. The request's body, up to 64 KiB, is the answer's
+body, with the request's `Content-Type` (else `application/json`); an empty
+body on `/api/executions…` is the route's own body. An answer naming the
+identity beats one naming only the form, and a told answer is used before the
+token and the login switch, so a test can refuse a right credential or let a
+wrong one in. Darkness still answers first.
+
+```bash
+curl -X POST localhost:8137/api/control/answers \
+  -H 'X-Iron-Monkey-Login: basic sam-olsen' -H 'X-Iron-Monkey-Status: 401'
+```
+
+`POST /oauth/token` mocks an OAuth2 token endpoint. Its login is `refresh`, with
+the fingerprint of the `refresh_token` field; it answers only as told, so the
+access token is whatever placeholder the test chose, and with nothing told it
+answers `501` `not_told`. With `--tls-port`, `--tls-cert` and `--tls-key`, files
+the test made, the same routes are also served over HTTPS; every client is
+asked for a certificate, none is refused for lacking one, and none is checked.
+Iron Monkey generates no token and keeps no secret.
 
 Records are kept for the current run plus the last nine — but that count is a
 floor, not a cap: a record still inside its inquiry window is never evicted. An

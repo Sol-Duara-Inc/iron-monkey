@@ -150,6 +150,7 @@ control plane.
 ```
 iron-monkey serve [--port 8137] [--host 127.0.0.1] [--token T]
                   [--token-scheme bearer|basic|header:<Name>] [--login succeed|fail]
+                  [--tls-port PORT --tls-cert server.pem --tls-key server.key]
                   [--config im.yaml] [--bus default]
                   [--workflow-root DIR] [--idle-timeout MS]
 ```
@@ -163,7 +164,11 @@ iron-monkey serve [--port 8137] [--host 127.0.0.1] [--token T]
 | `DELETE /api/control/go-dark` | answer again                                    |
 | `GET /api/control/login`      | the login: `{"login":"succeed"\|"fail"}`        |
 | `PUT /api/control/login`      | set it, with the same body                      |
-| `GET /api/control/logins`     | the last 100 requests the login judged          |
+| `GET /api/control/logins`     | the last 100 logins read, with their answers    |
+| `POST /api/control/answers`   | tell how one login is answered (see Auth)       |
+| `GET /api/control/answers`    | the told answers, in the order set              |
+| `DELETE /api/control/answers` | forget them all                                 |
+| `POST /oauth/token`           | the mocked token endpoint; answers only as told |
 | `GET /healthz`                | always answers, even while dark                 |
 
 The trigger body takes `workflow` (required), plus `config`, `bus`, `inject`,
@@ -216,12 +221,98 @@ expired credential; else `no credential was presented`, or
 answers dark first. The token is never written to a log, a body or the record.
 
 `PUT /api/control/login` with `{"login":"fail"}` or `{"login":"succeed"}`
-switches the login until a restart. `GET /api/control/logins` answers the last
-100 judged requests, oldest first, each with `at`, `method`, `route`,
-`presented` (the form, never the value: `header:<Name>`, `bearer`, `basic`,
-`token`, `authorization` or `none`), `outcome` and, on a refusal, `reason`.
-`run --serve` and `pitch --serve` keep `--inquiry-token`, a bearer token for
-the tool's API only.
+switches the login until a restart. `run --serve` and `pitch --serve` keep
+`--inquiry-token`, a bearer token for the tool's API only.
+
+**The login a request presents.** On the tool's API Iron Monkey reads one login
+from each request, in this order, and checks none of it:
+
+1. a header named by `--token-scheme header:<Name>` or by a told answer
+   (the scheme's first, then the answers', in the order set), present and not
+   empty: form `header:<Name>`, identity the fingerprint of its value;
+2. `Authorization`, by its first word: `bearer` and `token`, identity the
+   fingerprint of what follows (none when nothing does); `basic`, identity the
+   user, the decoded text before the first `:`; any other word, form
+   `authorization`, identity the fingerprint of the whole value;
+3. on the TLS port, a client certificate: form `client-cert`, identity its
+   subject `CN`;
+4. else `none`, with no identity.
+
+A fingerprint is `sha256:` and the first 16 lower-case hex digits of the
+SHA-256 of the material's UTF-8 bytes; `fingerprint("abc")` is
+`sha256:ba7816bf8f01cfea`. The material itself is never written to a log, a
+body or the record.
+
+**The record.** `GET /api/control/logins` answers the last 100 requests to the
+tool's API and to `POST /oauth/token`, oldest first, each recorded once its
+answer is sent: `at` (arrival), `method`, `route`, `presented`, `identity` when
+the login has one, `outcome` (`told` when a told answer was used, else
+`accepted` or `refused` as the login judged it, or `accepted` on the token
+endpoint), `reason` on a refusal, and `status`, the HTTP status sent. A
+darkened request is not recorded.
+
+#### Answers
+
+Iron Monkey is a mock engine. `POST /api/control/answers` tells how the tool
+answers one login, from its headers:
+
+| Header                   | Required | Value                                                     |
+| ------------------------ | -------- | --------------------------------------------------------- |
+| `X-Iron-Monkey-Login`    | yes      | `<form>` or `<form> <identity>`, split at the first space |
+| `X-Iron-Monkey-Status`   | yes      | an integer from 200 to 599                                |
+| `X-Iron-Monkey-Delay-Ms` | no       | an integer from 0 to 600000; default 0                    |
+| `X-Iron-Monkey-Location` | no       | sent as `Location`                                        |
+
+The forms are `none`, `bearer`, `basic`, `token`, `authorization`,
+`header:<Name>`, `client-cert` and `refresh`; `none` takes no identity. The
+identity is written as the record shows it. A `1xx` status is no final answer
+in HTTP; for no answer at all, go dark with `{"mode":"hang"}`.
+
+- The control request's body, up to 64 KiB, is the answer's body, byte for
+  byte, with its `Content-Type`, else `application/json`. `204` and `304` carry
+  none. An empty body on `/api/executions…` is the route's own body, with the
+  told status.
+- A `refresh` answer applies to `POST /oauth/token`; every other form to `GET`
+  and `HEAD` on the tool's API. An answer for the same login text replaces the
+  earlier one; header names compare without regard to case.
+- An answer naming a form and an identity beats one naming only the form.
+- On the tool's API, darkness answers first, then a matching told answer, then
+  the login switch and the token. A told answer is used even where they would
+  refuse.
+- The reply is `201` with `{"login":…,"status":…,"delayMs":…}`. A refusal is
+  `400` with a sentence naming the header and its rule.
+- `GET` lists the answers in the order set; `DELETE` removes them all. They
+  live in memory until removed or the daemon stops.
+
+```bash
+curl -X POST localhost:8137/api/control/answers \
+  -H 'X-Iron-Monkey-Login: basic sam-olsen' -H 'X-Iron-Monkey-Status: 200' \
+  -H 'Content-Type: application/json' -d '{"status":"failed","withheld":[]}'
+```
+
+#### The token endpoint
+
+`POST /oauth/token` mocks an OAuth2 token endpoint, on every port, with or
+without a control plane. It reads a form-encoded body of up to 64 KiB only to
+find the login: form `refresh`, identity the fingerprint of `refresh_token`. It
+checks nothing else, and answers only as told: the access token in a told body
+is any placeholder the test chose, such as
+`{"access_token":"sam-access-1","token_type":"Bearer","expires_in":3600}`. With
+nothing told it answers `501` with
+`{"error":"not_told","error_description":"Iron Monkey was told no answer for this login"}`.
+A body over 64 KiB is `413` `{"error":"request body too large"}`. Darkness, the
+login switch and the token do not apply to it.
+
+#### TLS
+
+`--tls-port`, `--tls-cert` and `--tls-key` (or `IRON_MONKEY_TLS_PORT`,
+`IRON_MONKEY_TLS_CERT` and `IRON_MONKEY_TLS_KEY`; a flag wins, an empty value is
+unset) serve the same routes over HTTPS on a second port, on the same bind
+address. The certificate and key are PEM files the test made; Iron Monkey
+generates none. Every client is asked for a certificate, none is refused for
+lacking one, and none is checked: not its chain, not its dates. A TLS port
+without both files, or a file that cannot be read, stops `serve` before it
+listens. `serve` then also prints `iron-monkey daemon (tls): https://<host>:<port>`.
 
 `X-Conduit-On-Behalf-Of` is logged verbatim on every request so the bench can
 assert the runner identity arrived.

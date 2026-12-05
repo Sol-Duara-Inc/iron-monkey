@@ -12,7 +12,7 @@ import {
 } from '../../src/execution/store.js';
 import { startInquiryServer } from '../../src/execution/server.js';
 import type { InquiryServer, InquiryServerOptions } from '../../src/execution/server.js';
-import { resolveLoginSettings } from '../../src/execution/login.js';
+import { fingerprint, resolveLoginSettings } from '../../src/execution/login.js';
 import { createLogger, setLogger } from '../../src/logger/index.js';
 import type { Logger } from '../../src/logger/index.js';
 import type { Manifest } from '../../src/manifest/types.js';
@@ -337,19 +337,37 @@ describe('the login record', () => {
     const after = Date.now();
 
     const logins = await record(s);
-    const want = asks.map(([method, route, , presented, reason]) =>
-      reason === undefined
-        ? { method, route, presented, outcome: 'accepted' }
-        : { method, route, presented, outcome: 'refused', reason },
-    );
+    // Who presented each login, as 0.12.0 records it: a fingerprint, a user, or none.
+    const identities: (string | undefined)[] = [
+      fingerprint(TOKEN),
+      fingerprint('x'),
+      fingerprint(TOKEN),
+      'carol',
+      fingerprint(TOKEN),
+      undefined,
+      fingerprint(TOKEN),
+      fingerprint(`${TOKEN.toUpperCase()} x`),
+      fingerprint('Digest x'),
+      undefined,
+      fingerprint(TOKEN),
+      fingerprint(TOKEN),
+    ];
+    const want = asks.map(([method, route, , presented, reason], i) => {
+      const identity = identities[i] === undefined ? {} : { identity: identities[i] };
+      return reason === undefined
+        ? { method, route, presented, ...identity, outcome: 'accepted', status: 200 }
+        : { method, route, presented, ...identity, outcome: 'refused', reason, status: 401 };
+    });
     expect(logins.map(({ at: _at, ...rest }) => rest)).toEqual(want);
     expect(Object.keys(logins[1])).toEqual([
       'at',
       'method',
       'route',
       'presented',
+      'identity',
       'outcome',
       'reason',
+      'status',
     ]);
     for (const { at } of logins) {
       expect(at).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);

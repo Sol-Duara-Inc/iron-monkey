@@ -1,5 +1,55 @@
+import { readFileSync } from 'node:fs';
 import { Command } from 'commander';
 import type { LogLevel, LogFormat } from '../../logger/index.js';
+
+/** The HTTPS port's settings, once read; `undefined` when there is no TLS port. */
+export interface TlsSettings {
+  port: number;
+  cert: Buffer;
+  key: Buffer;
+}
+
+/**
+ * Reads `--tls-port`, `--tls-cert` and `--tls-key`, or their variables. A flag
+ * wins over its variable, and an empty value is an unset one. The files are
+ * read here, so a wrong setting stops `serve` before it listens. Iron Monkey
+ * generates no certificate: these are files the test made.
+ *
+ * @throws One line naming the setting, when the files are missing or unreadable.
+ */
+export function resolveTlsSettings(
+  flags: { tlsPort?: number | string; tlsCert?: string; tlsKey?: string },
+  env: NodeJS.ProcessEnv,
+): TlsSettings | undefined {
+  const pick = (flag: number | string | undefined, variable: string | undefined) => {
+    const value = flag ?? variable;
+    return value === undefined || value === '' ? undefined : value;
+  };
+  const port = pick(flags.tlsPort, env.IRON_MONKEY_TLS_PORT);
+  if (port === undefined) return undefined;
+  const certPath = pick(flags.tlsCert, env.IRON_MONKEY_TLS_CERT) as string | undefined;
+  const keyPath = pick(flags.tlsKey, env.IRON_MONKEY_TLS_KEY) as string | undefined;
+  if (certPath === undefined || keyPath === undefined) {
+    throw new Error(
+      '--tls-port (IRON_MONKEY_TLS_PORT) needs --tls-cert and --tls-key (IRON_MONKEY_TLS_CERT, IRON_MONKEY_TLS_KEY)',
+    );
+  }
+  const read = (flag: string, variable: string, file: string): Buffer => {
+    try {
+      return readFileSync(file);
+    } catch (err) {
+      throw new Error(
+        `${flag} (${variable}) cannot be read: ${file}: ${(err as NodeJS.ErrnoException).code ?? (err as Error).message}`,
+      );
+    }
+  };
+  return {
+    // Read as --port is read.
+    port: typeof port === 'number' ? port : parseInt(port),
+    cert: read('--tls-cert', 'IRON_MONKEY_TLS_CERT', certPath),
+    key: read('--tls-key', 'IRON_MONKEY_TLS_KEY', keyPath),
+  };
+}
 
 /**
  * `iron-monkey serve` — the daemon.
@@ -19,12 +69,19 @@ import type { LogLevel, LogFormat } from '../../logger/index.js';
  *   DELETE /api/control/go-dark     answer again
  *   GET    /api/control/login       whether the tool's login succeeds or fails
  *   PUT    /api/control/login       set it: { "login": "succeed" | "fail" }
- *   GET    /api/control/logins      the last 100 requests the login judged
+ *   GET    /api/control/logins      the last 100 logins read, with their answers
+ *   POST   /api/control/answers     tell how one login is answered (X-Iron-Monkey-* headers)
+ *   GET    /api/control/answers     the told answers, in the order set
+ *   DELETE /api/control/answers     forget them all
+ *   POST   /oauth/token             the mocked token endpoint; answers only as told
  *   GET    /healthz                 always answers, even while dark
  *
  * Only the two GET routes on /api/executions (and HEAD on them) meet the
- * login that --token, --token-scheme and --login set; every other route is
- * the bench and takes no credential.
+ * login that --token, --token-scheme and --login set, after any told answer
+ * for that request's login; every other route but /oauth/token is the bench
+ * and takes no credential. With --tls-port, --tls-cert and --tls-key the
+ * same routes are also served over HTTPS, where a client certificate's CN is
+ * a login like any other, and is never checked.
  */
 export function serveCommand(): Command {
   const cmd = new Command('serve')
@@ -37,6 +94,13 @@ export function serveCommand(): Command {
       'bearer | basic | header:<Name> (env IRON_MONKEY_TOKEN_SCHEME)',
     )
     .option('--login <login>', 'succeed | fail (env IRON_MONKEY_LOGIN)')
+    .option(
+      '--tls-port <port>',
+      'also serve over HTTPS on this port (env IRON_MONKEY_TLS_PORT)',
+      parseInt,
+    )
+    .option('--tls-cert <file>', 'PEM server certificate and chain (env IRON_MONKEY_TLS_CERT)')
+    .option('--tls-key <file>', 'PEM server private key (env IRON_MONKEY_TLS_KEY)')
     .option('--config <path>', 'default Iron Monkey config for triggered runs')
     .option('--bus <name>', 'default bus for triggered runs')
     .option('--workflow-root <dir>', 'restrict triggered workflows to paths inside this directory')
@@ -57,6 +121,14 @@ export function serveCommand(): Command {
         token: options.token as string | undefined,
         tokenScheme: options.tokenScheme as string | undefined,
         login: options.login as string | undefined,
+      },
+      process.env,
+    );
+    const tls = resolveTlsSettings(
+      {
+        tlsPort: options.tlsPort as number | undefined,
+        tlsCert: options.tlsCert as string | undefined,
+        tlsKey: options.tlsKey as string | undefined,
       },
       process.env,
     );
@@ -85,6 +157,7 @@ export function serveCommand(): Command {
       token: login.token,
       tokenScheme: login.tokenScheme,
       login: login.login,
+      ...(tls !== undefined ? { tls } : {}),
       idleTimeoutMs: options.idleTimeout as number | undefined,
       catalogDir: catalogRoot.dir,
       onIdleShutdown: () => resolveIdle(),
@@ -99,7 +172,13 @@ export function serveCommand(): Command {
     });
 
     process.stdout.write(`iron-monkey daemon: ${server.url}\n`);
-    logger.info({ url: server.url, workflowRoot: options.workflowRoot }, 'daemon ready');
+    if (server.tlsUrl !== undefined) {
+      process.stdout.write(`iron-monkey daemon (tls): ${server.tlsUrl}\n`);
+    }
+    logger.info(
+      { url: server.url, tlsUrl: server.tlsUrl, workflowRoot: options.workflowRoot },
+      'daemon ready',
+    );
 
     const stop = (signal: string): void => {
       logger.info({ signal }, 'daemon stopping');
