@@ -132,31 +132,6 @@ describe('inquiry server — routing', () => {
 });
 
 describe('inquiry server — auth', () => {
-  it('requires the configured credential, and accepts it', async () => {
-    const store = new ExecutionStore({ now: () => T0 });
-    store.open('exec-1', 'wf', manifest([event('a')]));
-    const server = await serve(store, { token: 's3cret' });
-
-    expect((await fetch(`${server.url}/api/executions/exec-1`)).status).toBe(401);
-    expect(
-      (
-        await fetch(`${server.url}/api/executions/exec-1`, {
-          headers: { Authorization: 'Bearer wrong' },
-        })
-      ).status,
-    ).toBe(401);
-    expect(
-      (
-        await fetch(`${server.url}/api/executions/exec-1`, {
-          headers: {
-            Authorization: 'Bearer s3cret',
-            'X-Conduit-On-Behalf-Of': 'quality-engineering/msommer',
-          },
-        })
-      ).status,
-    ).toBe(200);
-  });
-
   it('accepts unauthenticated requests when no credential is configured', async () => {
     const server = await serve(new ExecutionStore({ now: () => T0 }));
     expect((await fetch(`${server.url}/healthz`)).status).toBe(200);

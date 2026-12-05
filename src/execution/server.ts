@@ -24,18 +24,17 @@
  * explicitly — `server.close()` alone waits for held connections, which turns
  * "shut down" into "shut down eventually".
  *
- * **The tool's API sits behind a login; the bench does not.** `GET` and
- * `HEAD` on `/api/executions` and `/api/executions/{id}` are the mocked tool's
- * API, and meet its login (`./login.ts`). The bench the person at the machine
- * drives never asks for a credential, as it stays reachable while dark. A
- * producer that is down never reads a credential, so darkness answers first.
+ * **The tool's API takes no login.** No route asks for a credential or reads
+ * one. A tester mocks a login on `/mlogin[/...]` (`./mlogin.ts`), which every
+ * server answers, control plane or not, as each request's own
+ * `X-Iron-Monkey-Resp-*` headers say. Darkness never reaches it. Its headers
+ * may carry a body, so the server takes request headers of up to 64 KiB.
  */
 
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { getLogger } from '../logger/index.js';
-import { judgeLogin, loginChallenge, LOGIN_RECORD_SIZE } from './login.js';
-import type { LoginRecordEntry, LoginSetting, TokenScheme } from './login.js';
+import { readMloginAnswer } from './mlogin.js';
 import { projectExecution, deriveStatus } from './projection.js';
 import type { ExecutionStore } from './store.js';
 
@@ -44,6 +43,12 @@ export const DEFAULT_IDLE_TIMEOUT_MS = 60 * 60_000;
 
 /** Largest control-plane request body accepted. */
 const MAX_BODY_BYTES = 64 * 1024;
+
+/** Largest request head accepted: room for a body in `X-Iron-Monkey-Resp-Body`. */
+const MAX_HEADER_BYTES = 64 * 1024;
+
+/** The longest wait Node's `setTimeout` takes in one call; longer fires at once. */
+const MAX_TIMER_MS = 2147483647;
 
 /** A run the control plane was asked to start. */
 export interface StartRunRequest {
@@ -93,15 +98,6 @@ export interface InquiryServerOptions {
    * not listen on every interface unasked.
    */
   host?: string;
-  /**
-   * The credential a caller of the tool's API must present; unset or empty,
-   * it takes none (dev default, paired with the loopback bind). Never the bench's.
-   */
-  token?: string;
-  /** How the credential is presented. Defaults to `bearer`. */
-  tokenScheme?: TokenScheme;
-  /** The login at start, `succeed` by default; the control plane can switch it. */
-  login?: LoginSetting;
   /** Quiet window before self-shutdown; `0` disables it entirely. */
   idleTimeoutMs?: number;
   /** Invoked after an idle shutdown, so a command can exit cleanly. */
@@ -145,6 +141,52 @@ function json(res: ServerResponse, status: number, body: unknown): void {
   res.end(payload);
 }
 
+/**
+ * Answers a request to `/mlogin[/...]` as its `X-Iron-Monkey-Resp-*` headers
+ * say, or `501` when Node cannot send that answer. The body is read to its end
+ * and discarded; nothing about the request is kept.
+ */
+async function answerMlogin(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const answer = readMloginAnswer(req.headers, req.headersDistinct);
+  req.resume();
+  if ('error' in answer) {
+    json(res, 501, { error: answer.error });
+    return;
+  }
+  if (!(await waitUnlessClosed(answer.delayMs, res))) return;
+  res.statusCode = answer.status;
+  for (const [name, value] of answer.headers) res.appendHeader(name, value);
+  res.end(answer.body);
+}
+
+/**
+ * Waits `ms` in steps Node's `setTimeout` can take. Resolves `false`, with the
+ * wait cleared, if the connection closes first: no one is left to answer.
+ */
+function waitUnlessClosed(ms: number, res: ServerResponse): Promise<boolean> {
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let left = ms;
+    let timer: NodeJS.Timeout | undefined;
+    const onClose = (): void => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const step = (): void => {
+      if (left <= 0) {
+        res.off('close', onClose);
+        resolve(true);
+        return;
+      }
+      const now = Math.min(left, MAX_TIMER_MS);
+      left -= now;
+      timer = setTimeout(step, now);
+    };
+    res.once('close', onClose);
+    step();
+  });
+}
+
 /** Reads a JSON body, capped, rejecting anything oversized or unparseable. */
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
@@ -178,19 +220,13 @@ export async function startInquiryServer(opts: InquiryServerOptions): Promise<In
   /** Epoch ms until which inquiries are darkened; 0 = lit. */
   let darkUntil = 0;
   let darkMode: DarkMode = '5xx';
-  /** The login in force; the control plane can switch it. */
-  let login: LoginSetting = opts.login ?? 'succeed';
-  const tokenScheme: TokenScheme = opts.tokenScheme ?? 'bearer';
-  const challenge = loginChallenge(opts.token, tokenScheme);
-  /** The last LOGIN_RECORD_SIZE requests the login judged, oldest first. */
-  const logins: LoginRecordEntry[] = [];
 
   const isDark = (): boolean => darkUntil > Date.now();
 
   /** `true` while any run is still open — an unconditional veto on shutdown. */
   const runInFlight = (): boolean => store.list().some((r) => r.endedAt === undefined);
 
-  const server: Server = createServer((req, res) => {
+  const server: Server = createServer({ maxHeaderSize: MAX_HEADER_BYTES }, (req, res) => {
     void handle(req, res).catch((err: unknown) => {
       logger.error({ err: (err as Error).message }, 'inquiry request failed');
       if (!res.headersSent) json(res, 500, { error: (err as Error).message });
@@ -203,31 +239,13 @@ export async function startInquiryServer(opts: InquiryServerOptions): Promise<In
     const url = new URL(req.url ?? '/', `http://${host}`);
     const route = url.pathname;
     const method = req.method ?? 'GET';
-    // Read once: the login and the dark answer below must agree on it.
+    // Read once, so every darkness check below agrees.
     const dark = isDark();
-    const toolApi =
-      (method === 'GET' || method === 'HEAD') &&
-      (route === '/api/executions' || route.startsWith('/api/executions/'));
-    // Only the tool's API meets the login, and only while it is lit.
-    const verdict =
-      toolApi && !dark
-        ? judgeLogin(req.headers, { token: opts.token, tokenScheme, login })
-        : undefined;
 
     // Logged verbatim so the bench can assert the runner identity arrived.
     // IM RECORDS this header; IM cannot verify it — it is inbound data, not
     // an authentication IM performs (docs/EXECUTION-INQUIRY.md §2).
-    logger.info({ method, route, onBehalfOf, ...verdict }, 'inquiry request');
-
-    if (verdict !== undefined) {
-      logins.push({ at: new Date().toISOString(), method, route, ...verdict });
-      if (logins.length > LOGIN_RECORD_SIZE) logins.shift();
-      if (verdict.outcome === 'refused') {
-        if (challenge !== undefined) res.setHeader('WWW-Authenticate', challenge);
-        json(res, 401, { error: 'unauthorized', reason: verdict.reason });
-        return;
-      }
-    }
+    logger.info({ method, route, onBehalfOf }, 'inquiry request');
 
     // ── control plane (daemon only) ─────────────────────────────────────────
     if (route.startsWith('/api/control/')) {
@@ -264,32 +282,6 @@ export async function startInquiryServer(opts: InquiryServerOptions): Promise<In
           return;
         }
       }
-      if (route === '/api/control/login') {
-        if (method === 'GET') {
-          json(res, 200, { login });
-          return;
-        }
-        if (method === 'PUT') {
-          let body: Record<string, unknown> = {};
-          try {
-            body = await readJson(req);
-          } catch {
-            // An unreadable body is refused below, as any other wrong body is.
-          }
-          if (body.login !== 'succeed' && body.login !== 'fail') {
-            json(res, 400, { error: `field 'login' must be "succeed" or "fail"` });
-            return;
-          }
-          login = body.login;
-          logger.warn({ login }, 'login set');
-          json(res, 200, { login });
-          return;
-        }
-      }
-      if (route === '/api/control/logins' && method === 'GET') {
-        json(res, 200, { logins });
-        return;
-      }
       json(res, 404, { error: 'unknown control route', route });
       return;
     }
@@ -305,6 +297,12 @@ export async function startInquiryServer(opts: InquiryServerOptions): Promise<In
         dark: isDark(),
         control: Boolean(control),
       });
+      return;
+    }
+
+    // ── the mock login (every server; darkness never reaches it) ────────────
+    if (route === '/mlogin' || route.startsWith('/mlogin/')) {
+      await answerMlogin(req, res);
       return;
     }
 
@@ -457,10 +455,7 @@ export async function startInquiryServer(opts: InquiryServerOptions): Promise<In
   const port = typeof address === 'object' && address !== null ? address.port : (opts.port ?? 0);
   resetIdle();
 
-  logger.info(
-    { host, port, idleTimeoutMs, authenticated: Boolean(opts.token), control: Boolean(control) },
-    'inquiry server listening',
-  );
+  logger.info({ host, port, idleTimeoutMs, control: Boolean(control) }, 'inquiry server listening');
 
   return { port, url: `http://${host}:${port}`, touch: resetIdle, close };
 }

@@ -166,7 +166,6 @@ iron-monkey version                   Print version and exit (also --version, -V
                         about it (read-only; no run-triggering — see `serve`)
 --inquiry-port <port>   Port for --serve (0 picks a free one)
 --inquiry-host <host>   Bind address for --serve (default 127.0.0.1)
---inquiry-token <tok>   Require this bearer credential on inquiries
 --idle-timeout <ms>     Quiet window before --serve retires itself; 0 never
                         retires (default 3600000)
 ```
@@ -182,7 +181,6 @@ iron-monkey version                   Print version and exit (also --version, -V
 --serve                    After the pitch, keep answering expiry inquiries
 --inquiry-port <port>      Port for --serve (0 picks a free one)
 --inquiry-host <host>      Bind address for --serve (default 127.0.0.1)
---inquiry-token <tok>      Require this bearer credential on inquiries
 --idle-timeout <ms>        Quiet window before --serve retires itself; 0 never
                            retires (default 3600000)
 ```
@@ -192,9 +190,6 @@ iron-monkey version                   Print version and exit (also --version, -V
 ```
 --port <port>              Listen port (default 8137; 0 picks a free one)
 --host <host>              Bind address (default 127.0.0.1)
---token <token>            Credential the tool's API requires (env IRON_MONKEY_TOKEN)
---token-scheme <scheme>    bearer | basic | header:<Name> (env IRON_MONKEY_TOKEN_SCHEME)
---login <login>            succeed | fail (env IRON_MONKEY_LOGIN)
 --config <path>            Default Iron Monkey config for triggered runs
 --bus <name>               Default bus for triggered runs
 --workflow-root <dir>      Restrict triggered workflows to paths inside this dir
@@ -266,9 +261,7 @@ GET    /api/executions        the retained records
 GET    /api/executions/{id}   the inquiry answer
 POST   /api/control/go-dark   stop answering: { "mode": "5xx"|"hang", "seconds": 30 }
 DELETE /api/control/go-dark   answer again
-GET    /api/control/login     the tool's login: { "login": "succeed"|"fail" }
-PUT    /api/control/login     set it, with the same body
-GET    /api/control/logins    the last 100 requests the login judged
+ANY    /mlogin[/...]          answers as its X-Iron-Monkey-Resp-* headers say
 GET    /healthz               always answers, even while dark
 ```
 
@@ -283,13 +276,44 @@ endpoint you darkened and cannot restore is a wedged rig. `run --serve` has no
 control plane: it answers about its own run and nothing more. Use
 `--workflow-root` to confine triggered workflow paths.
 
-Only the tool's API (`GET` and `HEAD` on `/api/executions` and
-`/api/executions/{id}`) meets the daemon's login; the bench never asks for a
-credential. `--token`, `--token-scheme` (`bearer`, `basic`, `header:<Name>`)
-and `--login` (`succeed`, `fail`), or `IRON_MONKEY_TOKEN`,
-`IRON_MONKEY_TOKEN_SCHEME` and `IRON_MONKEY_LOGIN`, set it. A refusal is `401`
-with a `reason`; `/api/control/login` switches the login, and
-`/api/control/logins` shows the form each request presented, never its value.
+#### The mock login: `/mlogin`
+
+No route takes a credential. To test a login, a tester sends it to `/mlogin`
+or any path under `/mlogin/`, with any method, and each request carries its
+own answer in headers addressed to Iron Monkey:
+
+| Header                        | Required       | Value                                                     |
+| ----------------------------- | -------------- | --------------------------------------------------------- |
+| `X-Iron-Monkey-Resp-Status`   | yes            | the status to send: digits, from 200 to 599               |
+| `X-Iron-Monkey-Resp-Delay-Ms` | no             | milliseconds to wait first: digits, 0 or more (default 0) |
+| `X-Iron-Monkey-Resp-Body`     | no             | the body to send: the header's value, byte for byte       |
+| `X-Iron-Monkey-Resp-Header`   | no, may repeat | one header to send, written `<Name>: <value>`             |
+
+```bash
+curl -i localhost:8137/mlogin/token \
+  -H 'X-Iron-Monkey-Resp-Status: 200' \
+  -H 'X-Iron-Monkey-Resp-Header: Content-Type: application/json' \
+  -H 'X-Iron-Monkey-Resp-Body: {"access_token":"placeholder-1","token_type":"Bearer"}'
+```
+
+Iron Monkey reads those headers and nothing else (not the method, path, query,
+any other header or the body), answers as they say, and keeps nothing: the
+same headers always get the same answer. It adds no header of its own; Node
+adds `Date`, and `Content-Length` or `Connection` only when they were not asked
+for. Every server serves it, `run --serve` and `pitch --serve` included;
+darkness never reaches it. Request headers may total 64 KiB, so a body can
+ride in one. A request asking for an answer Node cannot send (no status, a
+status outside 200 to 599, a delay or a header that is not well formed) gets
+`501` with `{"error":"<why>"}`, and only then.
+
+The tester closes the loop on its own side: a wrapper around the code under
+test adds the `X-Iron-Monkey-Resp-*` headers for the answer the test wants,
+notes what that code sent, and strips everything that is Iron Monkey's before
+the reply reaches it. A token-server exchange, a Kerberos domain controller
+(the reply's bytes encoded in `X-Iron-Monkey-Resp-Body`, decoded by the
+wrapper) and a client-certificate call all reach `/mlogin` that way, as plain
+HTTP: Iron Monkey has no TLS port. Every credential and token a tester sends
+Iron Monkey is a placeholder. Never point a real credential at Iron Monkey.
 
 Records are kept for the current run plus the last nine — but that count is a
 floor, not a cap: a record still inside its inquiry window is never evicted. An

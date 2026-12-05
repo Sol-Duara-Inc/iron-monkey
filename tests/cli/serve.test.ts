@@ -1,11 +1,13 @@
 /**
- * `iron-monkey serve` reads the tool's login from its flags and environment,
- * a flag winning, and refuses a setting outside its values before it listens.
- * Driven through commander; each daemon retires itself after a short idle
- * window, so every run ends on its own.
+ * `iron-monkey serve` reads no login setting: not from a flag, and not from
+ * the environment. Driven through commander; each daemon retires itself after
+ * a short idle window, so every run ends on its own.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import type { Command } from 'commander';
 import { serveCommand } from '../../src/cli/commands/serve.js';
+import { runCommand } from '../../src/cli/commands/run.js';
+import { pitchCommand } from '../../src/cli/commands/pitch.js';
 
 const KEYS = ['IRON_MONKEY_TOKEN', 'IRON_MONKEY_TOKEN_SCHEME', 'IRON_MONKEY_LOGIN'];
 const saved: Record<string, string | undefined> = {};
@@ -51,49 +53,23 @@ async function status(url: string, headers: Record<string, string> = {}): Promis
   return (await fetch(`${url}/api/executions`, { headers })).status;
 }
 
-describe('serve: the login settings', () => {
-  it('refuses a login or a scheme outside its values before it listens', async () => {
-    const login = '--login (IRON_MONKEY_LOGIN) must be succeed or fail, not "bogus"';
-    const scheme = (s: string) =>
-      `--token-scheme (IRON_MONKEY_TOKEN_SCHEME) must be bearer, basic or header:<Name> with a name of letters, digits and hyphens, not "${s}"`;
-    await expect(serve(['--login', 'bogus'])).rejects.toThrow(new Error(login));
-    await expect(serve(['--token-scheme', 'header:'])).rejects.toThrow(
-      new Error(scheme('header:')),
-    );
-    process.env.IRON_MONKEY_TOKEN_SCHEME = 'token';
-    await expect(serve([])).rejects.toThrow(new Error(scheme('token')));
-    process.env.IRON_MONKEY_TOKEN_SCHEME = '';
+describe('serve: no login', () => {
+  it('15: starts whatever the old login variables hold, and takes no credential', async () => {
+    process.env.IRON_MONKEY_TOKEN = 'im-env-token';
+    process.env.IRON_MONKEY_TOKEN_SCHEME = 'bogus';
     process.env.IRON_MONKEY_LOGIN = 'bogus';
-    await expect(serve([])).rejects.toThrow(new Error(login));
-    expect(printed).not.toContain('iron-monkey daemon:');
-  });
-
-  it('takes its settings from the environment', async () => {
-    process.env.IRON_MONKEY_TOKEN = 'im-env-token';
-    process.env.IRON_MONKEY_TOKEN_SCHEME = 'header:X-Api-Key';
     const [url, done] = await daemon([]);
-    expect(await status(url, { 'X-Api-Key': 'im-env-token' })).toBe(200);
-    expect(await status(url, { Authorization: 'Bearer im-env-token' })).toBe(401);
-    expect(await (await fetch(`${url}/api/control/login`)).json()).toEqual({ login: 'succeed' });
-    await done; // the daemon retires itself after the idle window
-  });
-
-  it('a flag wins over its variable', async () => {
-    process.env.IRON_MONKEY_TOKEN = 'im-env-token';
-    process.env.IRON_MONKEY_TOKEN_SCHEME = 'header:X-Api-Key';
-    process.env.IRON_MONKEY_LOGIN = 'succeed';
-    const flags = ['--token', 'im-flag-token', '--token-scheme', 'bearer', '--login', 'fail'];
-    const [url, done] = await daemon(flags);
-    expect(await status(url, { Authorization: 'Bearer im-flag-token' })).toBe(401);
-    await fetch(`${url}/api/control/login`, { method: 'PUT', body: '{"login":"succeed"}' });
-    expect(await status(url, { Authorization: 'Bearer im-flag-token' })).toBe(200);
-    expect(await status(url, { 'X-Api-Key': 'im-env-token' })).toBe(401);
-    await done;
-  });
-
-  it('with no token set, the tool takes no credential', async () => {
-    const [url, done] = await daemon([]);
+    expect(printed).toMatch(/iron-monkey daemon: http:\/\//);
     expect(await status(url)).toBe(200);
     await done;
+  });
+
+  it('16: has no login, inquiry-token or TLS flag', () => {
+    const longs = (cmd: Command): (string | undefined)[] => cmd.options.map((o) => o.long);
+    const serve = longs(serveCommand());
+    for (const flag of ['--token', '--token-scheme', '--login']) expect(serve).not.toContain(flag);
+    expect(serve.filter((flag) => flag?.startsWith('--tls'))).toEqual([]);
+    expect(longs(runCommand())).not.toContain('--inquiry-token');
+    expect(longs(pitchCommand())).not.toContain('--inquiry-token');
   });
 });
