@@ -125,7 +125,6 @@ fiction into the record. Only `withheld` is backfillable.
 | `200`       | record found                                |
 | `404`       | no execution by that id was ever known      |
 | `410`       | known, but the record aged out of retention |
-| `401`       | the tool's login refused it (see Auth)      |
 
 `404` and `410` are **answers**, not silence — distinct from the "endpoint
 down / hangs" row of the plugin's table. See finding F5 for what `410` should
@@ -148,8 +147,7 @@ four must be drivable from outside the process, so the daemon carries a
 control plane.
 
 ```
-iron-monkey serve [--port 8137] [--host 127.0.0.1] [--token T]
-                  [--token-scheme bearer|basic|header:<Name>] [--login succeed|fail]
+iron-monkey serve [--port 8137] [--host 127.0.0.1]
                   [--config im.yaml] [--bus default]
                   [--workflow-root DIR] [--idle-timeout MS]
 ```
@@ -161,9 +159,7 @@ iron-monkey serve [--port 8137] [--host 127.0.0.1] [--token T]
 | `GET /api/executions/{id}`    | the inquiry answer                              |
 | `POST /api/control/go-dark`   | stop answering: `{mode:"5xx"\|"hang", seconds}` |
 | `DELETE /api/control/go-dark` | answer again                                    |
-| `GET /api/control/login`      | the login: `{"login":"succeed"\|"fail"}`        |
-| `PUT /api/control/login`      | set it, with the same body                      |
-| `GET /api/control/logins`     | the last 100 requests the login judged          |
+| `ANY /mlogin[/...]`           | answers as its `X-Iron-Monkey-Resp-*` headers say |
 | `GET /healthz`                | always answers, even while dark                 |
 
 The trigger body takes `workflow` (required), plus `config`, `bus`, `inject`,
@@ -182,7 +178,7 @@ local.
 
 ```
 iron-monkey run <workflow.yaml> --serve [--inquiry-port N] [--inquiry-host H]
-                                [--inquiry-token T] [--idle-timeout MS]
+                                [--idle-timeout MS]
 ```
 
 `--serve` is available on `run` and `pitch`. The endpoint starts BEFORE the
@@ -193,35 +189,80 @@ has. The URL is written to stdout as well as the log, since the log may be
 JSON on another stream and an operator needs the address to configure the
 callback.
 
-### Auth
+### The mock login endpoint
 
-IM mocks a tool behind a login. Only the tool's API meets it: `GET` and `HEAD`
-on `/api/executions` and `/api/executions/{id}`. The bench (`/healthz`, every
-`/api/control/` route, `POST /api/executions`, `GET /api/catalog`) never asks
-for a credential.
+No route takes a credential: the tool's API answers darkness first, then the
+record, `404` or `410`, whatever the request carries. A tester mocks a login
+on `/mlogin` and every path under `/mlogin/` (not `/mlogins`), with any method
+and any query. Every server serves it, `serve`, `run --serve` and
+`pitch --serve` alike: it needs no control plane, because it keeps nothing. It
+sits after the control plane and `/healthz` and before darkness, so a darkened
+endpoint never reaches it.
 
-`serve` takes `--token`, `--token-scheme` and `--login`, or else
-`IRON_MONKEY_TOKEN`, `IRON_MONKEY_TOKEN_SCHEME` and `IRON_MONKEY_LOGIN`. No
-token: the tool's API takes none. `bearer` (default) takes
-`Authorization: Bearer <token>`; `basic`, `Authorization: Basic` with base64 of
-the token, written `user:secret`; `header:<Name>`, the token bare under that
-header. The login is `succeed` (default) or `fail`. Any other value stops
-`serve` before it listens.
+Each request carries its own answer in headers addressed to Iron Monkey:
 
-A refusal is `401` with `{"error":"unauthorized","reason":"<reason>"}`, and,
-with a token set, `WWW-Authenticate` for `bearer` and `basic`. The reason is
-`this tool's login is set to fail` at `fail`, as a tool answers a revoked or
-expired credential; else `no credential was presented`, or
-`the credential presented is not the one this tool takes`. A darkened endpoint
-answers dark first. The token is never written to a log, a body or the record.
+| Header                        | Required       | Value                                                     |
+| ----------------------------- | -------------- | --------------------------------------------------------- |
+| `X-Iron-Monkey-Resp-Status`   | yes            | the status to send: digits only, from 200 to 599          |
+| `X-Iron-Monkey-Resp-Delay-Ms` | no             | ms to wait before answering: digits, 0 or more; default 0 |
+| `X-Iron-Monkey-Resp-Body`     | no             | the body to send: the header's value, byte for byte       |
+| `X-Iron-Monkey-Resp-Header`   | no, may repeat | one header to send, written `<Name>: <value>`             |
 
-`PUT /api/control/login` with `{"login":"fail"}` or `{"login":"succeed"}`
-switches the login until a restart. `GET /api/control/logins` answers the last
-100 judged requests, oldest first, each with `at`, `method`, `route`,
-`presented` (the form, never the value: `header:<Name>`, `bearer`, `basic`,
-`token`, `authorization` or `none`), `outcome` and, on a refusal, `reason`.
-`run --serve` and `pitch --serve` keep `--inquiry-token`, a bearer token for
-the tool's API only.
+Iron Monkey reads those headers and nothing else: not the method, the path,
+the query, any other header or the body, which it reads to its end and
+discards. It keeps no list, record or count, so the same headers always get
+the same answer. It waits the delay (in steps, past the longest single
+`setTimeout`, and gives up the wait if the connection closes), then sends the
+status, each asked-for header in order (`res.appendHeader`, so a repeated name
+is sent each time and a comma in a value stays whole), and the body. A `HEAD`
+gets no body. A status from 100 to 199 cannot be a final answer, so the range
+is 200 to 599. Iron Monkey adds no header of its own: Node adds `Date`,
+`Content-Length` when neither it nor `Transfer-Encoding` was asked for, and
+`Connection`/`Keep-Alive` unless `Connection` was asked for. A tester may ask
+for `Content-Length`, `Transfer-Encoding` or `Connection` values that do not
+match the body, as a real tool can send them. The server takes request headers
+of up to 64 KiB in all, so a body can ride in a header; bytes a header cannot
+carry, the tester encodes and decodes on its own side.
+
+The tester holds the authority over what it asks for, so Iron Monkey refuses
+only an answer it cannot send, with `501`, `Content-Type: application/json`
+and `{"error":"<sentence>"}`. The checks run in this order; the first that
+fails is answered:
+
+| Cause                                                                 | Sentence                                                                     |
+| --------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| no `X-Iron-Monkey-Resp-Status`                                        | `the request carries no X-Iron-Monkey-Resp-Status`                           |
+| a status not digits, or outside 200 to 599                            | `X-Iron-Monkey-Resp-Status must be an integer from 200 to 599`               |
+| a delay not digits                                                    | `X-Iron-Monkey-Resp-Delay-Ms must be an integer of 0 or more`                |
+| a header with no `:`, or a name `http.validateHeaderName` refuses     | `X-Iron-Monkey-Resp-Header must be <Name>: <value>, with a name HTTP allows` |
+
+**How a tester closes the loop.** The tester's code sends every call to Iron
+Monkey through a wrapper of its own. The wrapper adds the
+`X-Iron-Monkey-Resp-*` headers for the answer the test wants, notes what the
+code under test sent (the test's proof of what was carried), and removes
+everything that is Iron Monkey's before the reply reaches that code.
+
+- **A refusal, then a success.** One call asks for `401`, and the test checks
+  the code treated it as a refusal; the next asks for `200`, a `Content-Type`
+  and the body the code should read.
+- **A token exchange.** The call to the token server goes to `/mlogin/token`,
+  asking for `200` and a placeholder token, such as
+  `{"access_token":"placeholder-1","token_type":"Bearer","expires_in":3600}`.
+  The next call, to the tool, carries `Authorization: Bearer placeholder-1`,
+  which the wrapper sees.
+- **A Kerberos domain controller.** The wrapper carries each Kerberos message
+  to `/mlogin/kdc` as an HTTP body, asking for `200` and the reply's bytes,
+  encoded in `X-Iron-Monkey-Resp-Body`, which it decodes and hands back: an
+  `AS-REQ` answered by a placeholder `AS-REP`, a `TGS-REQ` by a placeholder
+  `TGS-REP`, then the tool's call with `Authorization: Negotiate`. A refusal is
+  a `KRB-ERROR` in place of a reply.
+- **A client certificate.** The code under test attaches a certificate to an
+  `https` call on a transport the wrapper is handed. The wrapper notes it
+  there and carries the call to `/mlogin` over plain HTTP. No handshake
+  happens; Iron Monkey has no TLS port and never sees the certificate.
+
+Every credential and token a tester sends Iron Monkey is a placeholder. Never
+point a real credential at Iron Monkey.
 
 `X-Conduit-On-Behalf-Of` is logged verbatim on every request so the bench can
 assert the runner identity arrived.
@@ -254,7 +295,7 @@ IM's injection vocabulary is `missing | malformed | out-of-order | late |
 duplicate | abort`. The mutation surface is gated by the COMMAND, not a
 separate flag: `run --serve` passes no control plane and is strictly read-only,
 while `iron-monkey serve` enables triggering and go-dark. Both bind loopback by
-default and accept `--token`. (An earlier draft of this section promised a
+default. (An earlier draft of this section promised a
 `--bench-controls` flag; that is not what was built, and the command split does
 the same job.)
 

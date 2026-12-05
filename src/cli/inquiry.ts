@@ -51,7 +51,6 @@ export async function serveInquiriesUntilIdle(
     store: getExecutionStore(),
     port: options.inquiryPort as number | undefined,
     host: options.inquiryHost as string | undefined,
-    token: options.inquiryToken as string | undefined,
     idleTimeoutMs: options.idleTimeout as number | undefined,
     onIdleShutdown: () => resolveIdle(),
   });

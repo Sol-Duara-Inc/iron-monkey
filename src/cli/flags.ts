@@ -22,7 +22,6 @@ export function addCommonFlags(cmd: Command): Command {
     )
     .option('--inquiry-port <port>', 'port for --serve; 0 picks a free one', parseInt)
     .option('--inquiry-host <host>', 'bind address for --serve (default 127.0.0.1)')
-    .option('--inquiry-token <token>', 'require this bearer credential on inquiries')
     .option(
       '--idle-timeout <ms>',
       'quiet window before --serve retires itself; 0 never retires (default 3600000)',
